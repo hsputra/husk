@@ -54,6 +54,7 @@ struct Walker<'a, 'p> {
     parents: HashMap<NodeHandle, NodeHandle>,
     best: Option<(NodeHandle, f64)>,
     fallback: Option<(NodeHandle, usize)>,
+    debug: Vec<(f64, String, usize, usize)>,
 }
 
 /// Find the main content node in the parsed document.
@@ -67,10 +68,19 @@ pub fn find_main_content(dom: &VDom) -> Option<ExtractedContent> {
         parents: HashMap::new(),
         best: None,
         fallback: None,
+        debug: Vec::new(),
     };
 
     for handle in dom.children() {
         walker.walk(*handle, None);
+    }
+
+    if std::env::var("HUSK_DEBUG").is_ok() {
+        walker.debug.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        eprintln!("--- top 15 candidates (score, tag/class, total_len, junk_len) ---");
+        for (score, label, total, junk) in walker.debug.iter().take(15) {
+            eprintln!("{:>10.1}  {:<40}  total={:<6} junk={}", score, label, total, junk);
+        }
     }
 
     let winner = walker
@@ -143,6 +153,17 @@ impl<'a, 'p> Walker<'a, 'p> {
                 let is_junk = NEGATIVE_TAGS.contains(&name.as_str()) || class_bonus < 0.0;
 
                 let score = score_node(&stats, class_bonus, POSITIVE_TAGS.contains(&name.as_str()), is_junk);
+
+                if std::env::var("HUSK_DEBUG").is_ok() && stats.total_text_len > 50 {
+                    let class = tag
+                        .attributes()
+                        .get("class")
+                        .flatten()
+                        .map(|b| b.as_utf8_str().to_string())
+                        .unwrap_or_default();
+                    self.debug.push((score, format!("<{name} class=\"{class}\">"), stats.total_text_len, stats.junk_text_len));
+                }
+
                 let better_best = match self.best {
                     Some((_, best_score)) => score > best_score,
                     None => true,

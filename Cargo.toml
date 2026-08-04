@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 pyo3 = { version = "0.22", optional = true }
 tl = "0.7"
+regex = "1"
 
 [features]
 default = []

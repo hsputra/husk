@@ -11,6 +11,18 @@ const BLOCK_TAGS: &[&str] = &[
     "section", "article", "main", "figure", "form",
 ];
 
+/// Chrome tags that must never be folded into inline/implicit-paragraph
+/// content, even when they turn up *inside* the winning content node
+/// (e.g. a breadcrumb `<nav>` nested at the top of an `<article>`).
+/// Without this, the "fold unknown tags into inline text" fallback that
+/// exists for FM3 ends up leaking chrome into the output instead of
+/// dropping it -- this was measured directly against a real page during
+/// v0.1 accuracy testing (precision 0.691 due to leaked breadcrumb links).
+/// Note: `form` is deliberately *not* here -- FM5 requires form-wrapped
+/// content to still be extracted, since real sites (e.g. Reddit comments)
+/// nest legitimate content inside `<form>`.
+const EXCLUDE_TAGS: &[&str] = &["nav", "header", "footer", "aside", "button"];
+
 /// v0.1 scope: headings, paragraphs, nested lists, links. No tables, code
 /// blocks, or images yet (SPEC.md §14 milestones) -- those are v0.2.
 pub fn emit(extracted: &ExtractedContent, parser: &Parser) -> String {
@@ -53,7 +65,11 @@ fn emit_block_children(tag: &HTMLTag, parser: &Parser, out: &mut String) {
             }
             Node::Tag(ref child_tag) => {
                 let name = child_tag.name().as_utf8_str().to_string();
-                if BLOCK_TAGS.contains(&name.as_str()) {
+                if EXCLUDE_TAGS.contains(&name.as_str()) {
+                    // Chrome nested inside the winning content node (e.g. a
+                    // breadcrumb <nav> at the top of an <article>) -- drop
+                    // it, don't fold it into surrounding prose.
+                } else if BLOCK_TAGS.contains(&name.as_str()) {
                     flush_inline(&mut inline_buffer, out);
                     emit_block(child_tag, parser, out, 0);
                 } else {
