@@ -14,6 +14,11 @@ crate-type = ["cdylib", "rlib"]
 pyo3 = { version = "0.22", optional = true }
 tl = "0.7"
 regex = "1"
+rayon = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
 
 [features]
 default = []

@@ -3,6 +3,7 @@ mod markdown;
 
 use std::sync::LazyLock;
 
+use rayon::prelude::*;
 use regex::Regex;
 
 /// `tl`'s parser is deliberately not spec-strict (chosen for raw throughput
@@ -40,6 +41,17 @@ pub fn extract_markdown(html: &str) -> String {
     }
 }
 
+/// Bulk entry point: processes many documents in parallel across all
+/// available CPU cores via Rayon. This is the actual claimed differentiator
+/// (SPEC.md §11.1 target: throughput at scale) -- unlike single-page
+/// `extract_markdown`, which any two-line Python glue script can already
+/// approximate the *shape* of, this is the dimension a same-process,
+/// no-GIL thread pool can do that Python fundamentally cannot replicate
+/// without paying for it in separate OS processes.
+pub fn extract_markdown_many(htmls: &[String]) -> Vec<String> {
+    htmls.par_iter().map(|html| extract_markdown(html)).collect()
+}
+
 #[cfg(feature = "python")]
 mod python {
     use pyo3::prelude::*;
@@ -49,9 +61,17 @@ mod python {
         Ok(crate::extract_markdown(html))
     }
 
+    /// Releases the GIL for the whole batch so Python threads aren't
+    /// blocked while Rayon works across cores.
+    #[pyfunction(name = "extract_many")]
+    fn py_extract_many(py: Python<'_>, htmls: Vec<String>) -> PyResult<Vec<String>> {
+        py.allow_threads(|| Ok(crate::extract_markdown_many(&htmls)))
+    }
+
     #[pymodule]
     fn husk(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(py_extract, m)?)?;
+        m.add_function(wrap_pyfunction!(py_extract_many, m)?)?;
         Ok(())
     }
 }
