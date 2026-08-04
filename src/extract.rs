@@ -15,6 +15,18 @@ const NEGATIVE_TAGS: &[&str] = &["nav", "footer", "aside"];
 /// Includes `newsletter`/`signup` specifically for FM4 (wrong-content-grabbed
 /// failure mode — trafilatura pulling newsletter signup text instead of the
 /// article on protocol.com).
+///
+/// `comment` is intentionally kept despite the WCXB benchmark paper (Foley
+/// 2026) documenting "extractors that filter `class=\"comment\"` elements
+/// lose the primary content" as a named forum-page failure mode. Tested
+/// removing it directly (docs/husk/SPEC.md §11.1.3): forum F1 barely moved
+/// (0.548 -> 0.553) while article F1 regressed (0.819 -> 0.811 on
+/// ScrapingHub) and overall WCXB F1 went slightly negative (0.7472 ->
+/// 0.7463). Reverted -- the real forum weakness is very likely structural
+/// (this algorithm picks one winning subtree; a forum thread's content is
+/// spread across many sibling post containers), not a keyword match, so
+/// this specific fix doesn't hold up under measurement even though the
+/// stated rationale sounded right.
 const JUNK_PATTERNS: &[&str] = &[
     "nav", "sidebar", "comment", "advert", "cookie", "subscribe", "newsletter",
     "signup", "sign-up", "menu", "footer", "banner", "promo", "related",
