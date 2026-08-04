@@ -37,6 +37,13 @@ const CONTENT_PATTERNS: &[&str] = &["content", "article", "post", "main", "body"
 
 const CONFIDENCE_THRESHOLD: f64 = 150.0;
 
+/// A sibling qualifies to join the winner's content cluster if its own
+/// score is at least this fraction of the winner's score (and it shares
+/// the winner's tag name -- see `find_content_cluster`). Not yet tuned
+/// against a benchmark; starting value, expected to need adjustment based
+/// on real WCXB forum/collection/listing measurement (SPEC.md §11.1.3/.4).
+const SIBLING_CLUSTER_RATIO: f64 = 0.2;
+
 #[derive(Debug, Clone, Copy, Default)]
 struct NodeStats {
     total_text_len: usize,
@@ -54,10 +61,12 @@ struct NodeStats {
     junk_text_len: usize,
 }
 
-/// Result of the extraction pass: the winning content node, plus an
-/// optional sibling `<header>` node found via FM2 handling.
+/// Result of the extraction pass: the winning content node(s) -- usually
+/// one, but see `find_content_cluster` for the repeated-sibling case
+/// (forum posts, product cards) -- plus an optional sibling `<header>`
+/// node found via FM2 handling.
 pub struct ExtractedContent {
-    pub content: NodeHandle,
+    pub content: Vec<NodeHandle>,
     pub prepended_header: Option<NodeHandle>,
 }
 
@@ -66,6 +75,13 @@ struct Walker<'a, 'p> {
     parents: HashMap<NodeHandle, NodeHandle>,
     best: Option<(NodeHandle, f64)>,
     fallback: Option<(NodeHandle, usize)>,
+    /// Every tag node's own score, not just the winner's -- needed to
+    /// evaluate whether the winner's siblings are also content-worthy
+    /// (`find_content_cluster`), since a sibling of a real forum post can
+    /// legitimately score below the *global* CONFIDENCE_THRESHOLD (that's
+    /// exactly why it didn't individually win) while still being real
+    /// content once judged relative to its winning sibling instead.
+    scores: HashMap<NodeHandle, f64>,
     debug: Vec<(f64, String, usize, usize)>,
 }
 
@@ -80,6 +96,7 @@ pub fn find_main_content(dom: &VDom) -> Option<ExtractedContent> {
         parents: HashMap::new(),
         best: None,
         fallback: None,
+        scores: HashMap::new(),
         debug: Vec::new(),
     };
 
@@ -95,15 +112,19 @@ pub fn find_main_content(dom: &VDom) -> Option<ExtractedContent> {
         }
     }
 
-    let winner = walker
-        .best
-        .map(|(h, _)| h)
-        .or_else(|| walker.fallback.map(|(h, _)| h))?;
+    let (winner, winner_score) = match walker.best {
+        Some((h, s)) => (h, s),
+        None => {
+            let (h, _) = walker.fallback?;
+            (h, 0.0)
+        }
+    };
 
     let prepended_header = walker.find_sibling_header(winner);
+    let content = walker.find_content_cluster(winner, winner_score);
 
     Some(ExtractedContent {
-        content: winner,
+        content,
         prepended_header,
     })
 }
@@ -165,6 +186,7 @@ impl<'a, 'p> Walker<'a, 'p> {
                 let is_junk = NEGATIVE_TAGS.contains(&name.as_str()) || class_bonus < 0.0;
 
                 let score = score_node(&stats, class_bonus, POSITIVE_TAGS.contains(&name.as_str()), is_junk);
+                self.scores.insert(handle, score);
 
                 if std::env::var("HUSK_DEBUG").is_ok() && stats.total_text_len > 50 {
                     let class = tag
@@ -225,6 +247,54 @@ impl<'a, 'p> Walker<'a, 'p> {
             }
         }
         None
+    }
+
+    /// Repeated-sibling-content handling (WCXB-informed, SPEC.md §11.1.3):
+    /// forum threads, product grids, and listing cards spread real content
+    /// across *many* same-tag sibling containers rather than one. Picking
+    /// only the single globally-best-scoring node structurally can't
+    /// represent that -- a sibling forum post can score well below the
+    /// global CONFIDENCE_THRESHOLD (that's exactly why it didn't win
+    /// outright) while still clearly being real content relative to its
+    /// winning sibling.
+    ///
+    /// Extends the winner to include same-tag siblings scoring at least
+    /// `SIBLING_CLUSTER_RATIO` of the winner's own score, in document
+    /// order. For the common single-article case (no qualifying siblings),
+    /// this returns exactly `[winner]` -- purely additive, zero regression
+    /// risk for page types that already work.
+    fn find_content_cluster(&self, winner: NodeHandle, winner_score: f64) -> Vec<NodeHandle> {
+        let winner_name = winner
+            .get(self.parser)
+            .and_then(Node::as_tag)
+            .map(|t| t.name().as_utf8_str().to_string());
+        let (Some(winner_name), Some(&parent)) = (winner_name, self.parents.get(&winner)) else {
+            return vec![winner];
+        };
+        let Some(parent_tag) = parent.get(self.parser).and_then(Node::as_tag) else {
+            return vec![winner];
+        };
+
+        let threshold = winner_score * SIBLING_CLUSTER_RATIO;
+        let mut cluster = Vec::new();
+        for sibling in parent_tag.children().top().iter() {
+            if *sibling == winner {
+                cluster.push(*sibling);
+                continue;
+            }
+            let Some(sibling_tag) = sibling.get(self.parser).and_then(Node::as_tag) else {
+                continue;
+            };
+            if sibling_tag.name().as_utf8_str() != winner_name {
+                continue;
+            }
+            let sibling_score = self.scores.get(sibling).copied().unwrap_or(0.0);
+            if sibling_score >= threshold {
+                cluster.push(*sibling);
+            }
+        }
+        // `.top()` iteration is already document order, so `cluster` is too.
+        cluster
     }
 }
 

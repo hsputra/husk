@@ -41,9 +41,15 @@ pub fn emit(extracted: &ExtractedContent, parser: &Parser) -> String {
         }
     }
 
-    if let Some(node) = extracted.content.get(parser) {
-        if let Some(tag) = node.as_tag() {
-            emit_block_children(tag, parser, &mut out);
+    // Usually one node; multiple when a repeated-sibling content cluster
+    // was detected (forum posts, product cards -- see extract.rs
+    // find_content_cluster). Each is emitted in document order, same
+    // paragraph/list/heading rules as a single-node extraction.
+    for handle in &extracted.content {
+        if let Some(node) = handle.get(parser) {
+            if let Some(tag) = node.as_tag() {
+                emit_block_children(tag, parser, &mut out);
+            }
         }
     }
 
