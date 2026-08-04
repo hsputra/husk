@@ -37,11 +37,10 @@ const CONTENT_PATTERNS: &[&str] = &["content", "article", "post", "main", "body"
 
 const CONFIDENCE_THRESHOLD: f64 = 150.0;
 
-/// A sibling qualifies to join the winner's content cluster if its own
-/// score is at least this fraction of the winner's score (and it shares
-/// the winner's tag name -- see `find_content_cluster`). Not yet tuned
-/// against a benchmark; starting value, expected to need adjustment based
-/// on real WCXB forum/collection/listing measurement (SPEC.md §11.1.3/.4).
+/// Score-ratio threshold used by the two (both reverted) content-cluster
+/// attempts -- see `find_content_cluster`. Kept for whoever tries a third
+/// approach; currently unused since clustering is disabled.
+#[allow(dead_code)]
 const SIBLING_CLUSTER_RATIO: f64 = 0.2;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -82,6 +81,11 @@ struct Walker<'a, 'p> {
     /// exactly why it didn't individually win) while still being real
     /// content once judged relative to its winning sibling instead.
     scores: HashMap<NodeHandle, f64>,
+    /// Pre-order visitation index per tag node, for sorting a multi-node
+    /// content cluster back into document/reading order once candidates
+    /// can come from anywhere in the tree, not just direct siblings.
+    order: HashMap<NodeHandle, usize>,
+    order_counter: usize,
     debug: Vec<(f64, String, usize, usize)>,
 }
 
@@ -97,6 +101,8 @@ pub fn find_main_content(dom: &VDom) -> Option<ExtractedContent> {
         best: None,
         fallback: None,
         scores: HashMap::new(),
+        order: HashMap::new(),
+        order_counter: 0,
         debug: Vec::new(),
     };
 
@@ -138,6 +144,8 @@ impl<'a, 'p> Walker<'a, 'p> {
         if let Some(parent) = parent {
             self.parents.insert(handle, parent);
         }
+        self.order.insert(handle, self.order_counter);
+        self.order_counter += 1;
 
         let node = match handle.get(self.parser) {
             Some(n) => n.clone(),
@@ -249,52 +257,54 @@ impl<'a, 'p> Walker<'a, 'p> {
         None
     }
 
-    /// Repeated-sibling-content handling (WCXB-informed, SPEC.md §11.1.3):
-    /// forum threads, product grids, and listing cards spread real content
-    /// across *many* same-tag sibling containers rather than one. Picking
-    /// only the single globally-best-scoring node structurally can't
-    /// represent that -- a sibling forum post can score well below the
-    /// global CONFIDENCE_THRESHOLD (that's exactly why it didn't win
-    /// outright) while still clearly being real content relative to its
-    /// winning sibling.
+    /// Repeated-content clustering: **disabled**, after two measured
+    /// attempts both failed (SPEC.md §11.1.3-.5). Currently a no-op --
+    /// always returns `[winner]`, identical to having no clustering at
+    /// all. Kept as documented history plus working infrastructure
+    /// (`scores`, `order`, `is_ancestor`) for whoever picks this up next,
+    /// rather than deleted and silently rediscovered later:
     ///
-    /// Extends the winner to include same-tag siblings scoring at least
-    /// `SIBLING_CLUSTER_RATIO` of the winner's own score, in document
-    /// order. For the common single-article case (no qualifying siblings),
-    /// this returns exactly `[winner]` -- purely additive, zero regression
-    /// risk for page types that already work.
-    fn find_content_cluster(&self, winner: NodeHandle, winner_score: f64) -> Vec<NodeHandle> {
-        let winner_name = winner
-            .get(self.parser)
-            .and_then(Node::as_tag)
-            .map(|t| t.name().as_utf8_str().to_string());
-        let (Some(winner_name), Some(&parent)) = (winner_name, self.parents.get(&winner)) else {
-            return vec![winner];
-        };
-        let Some(parent_tag) = parent.get(self.parser).and_then(Node::as_tag) else {
-            return vec![winner];
-        };
+    /// - **Attempt 1 (direct siblings only)**: extend winner to same-tag
+    ///   siblings under the same parent scoring >= `SIBLING_CLUSTER_RATIO`
+    ///   of its score. Result: zero measurable effect in either direction.
+    ///   Diagnosed why: on a real Stack Exchange-style forum page, the
+    ///   question and each answer individually cleared the threshold, but
+    ///   aren't direct siblings -- they're nested under separate
+    ///   structural containers (`#question`, `#answers > .answer`).
+    /// - **Attempt 2 (whole-document search)**: same threshold, but
+    ///   search all same-tag-name nodes anywhere in the document, keeping
+    ///   only ancestors when one candidate contains another. Result: a
+    ///   real *regression* -- overall WCXB F1 0.747 -> 0.740, and forum
+    ///   itself got worse (0.548 -> 0.535), not better, because it also
+    ///   pulled in unrelated same-tag content elsewhere on the page (a
+    ///   global "Hot Network Questions" sidebar widget, in the diagnosed
+    ///   case) that happened to clear the same score threshold. Only
+    ///   `listing` improved (0.592 -> 0.611), not enough to justify the
+    ///   regression everywhere else, including the page type it targeted.
+    ///
+    /// Both reverted. Forum/product/collection extraction remains
+    /// genuinely unsolved here, consistent with WCXB's own characterization
+    /// of the field -- not just their claim, confirmed under our own
+    /// repeated testing. A real next attempt likely needs a *tighter*
+    /// signal than "same tag name, similar score" (e.g. matching class-name
+    /// patterns between candidates, or being nested no more than N levels
+    /// from a shared ancestor) rather than a looser search than direct
+    /// siblings, which is the opposite direction from what was tried here.
+    #[allow(dead_code)]
+    fn find_content_cluster(&self, winner: NodeHandle, _winner_score: f64) -> Vec<NodeHandle> {
+        vec![winner]
+    }
 
-        let threshold = winner_score * SIBLING_CLUSTER_RATIO;
-        let mut cluster = Vec::new();
-        for sibling in parent_tag.children().top().iter() {
-            if *sibling == winner {
-                cluster.push(*sibling);
-                continue;
+    #[allow(dead_code)]
+    fn is_ancestor(&self, potential_ancestor: NodeHandle, node: NodeHandle) -> bool {
+        let mut current = node;
+        while let Some(&parent) = self.parents.get(&current) {
+            if parent == potential_ancestor {
+                return true;
             }
-            let Some(sibling_tag) = sibling.get(self.parser).and_then(Node::as_tag) else {
-                continue;
-            };
-            if sibling_tag.name().as_utf8_str() != winner_name {
-                continue;
-            }
-            let sibling_score = self.scores.get(sibling).copied().unwrap_or(0.0);
-            if sibling_score >= threshold {
-                cluster.push(*sibling);
-            }
+            current = parent;
         }
-        // `.top()` iteration is already document order, so `cluster` is too.
-        cluster
+        false
     }
 }
 
